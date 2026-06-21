@@ -1,0 +1,20 @@
+[package]
+name = "git-tools"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "git"
+path = "src/bin/git.rs"
+
+[[bin]]
+name = "git-wrapper"
+path = "src/bin/git-wrapper/main.rs"
+
+[[bin]]
+name = "git-clone"
+path = "src/bin/git-clone.rs"
+
+[dependencies]
+git2 = { version = "0.21", features = ["https", "ssh"] }
