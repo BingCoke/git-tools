@@ -18,3 +18,12 @@ path = "src/bin/git-clone.rs"
 
 [dependencies]
 git2 = { version = "0.21", features = ["https", "ssh"] }
+ipnet = "2"
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+ssh-key = "0.6"
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+# The Windows WinCNG backend disables Ed25519; keep SSH in-process with static OpenSSL.
+libssh2-sys = { version = "0.3.2", features = ["openssl-on-win32", "vendored-openssl"] }

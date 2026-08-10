@@ -1,228 +1,166 @@
+#[path = "../routing.rs"]
+mod routing;
+
+use routing::{decide_route, Destination, RoutingContext};
 use std::env;
-use std::process::{Command, exit};
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
+use std::process::{exit, Command};
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    
-    // 获取原始 git 路径
-    let original_git = env::var("ORIGINAL_GIT_EXE")
-        .unwrap_or_else(|_| {
-            eprintln!("Error: ORIGINAL_GIT_EXE environment variable not set");
-            eprintln!("Please set it to the path of your original git.exe");
-            exit(1);
-        });
-    
-    let command_args = &args[1..];
-    if command_args.is_empty() {
-        run_command(&original_git, command_args);
-        return;
-    }
+    let command_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let original_git = env::var_os("ORIGINAL_GIT_EXE").unwrap_or_else(|| {
+        eprintln!("Error: ORIGINAL_GIT_EXE environment variable not set");
+        eprintln!("Please set it to the path of your original git.exe");
+        exit(1);
+    });
+    let verbose = verbose_requested(&command_args);
+    let routing_context = RoutingContext::from_process();
 
-    let Some(invocation) = parse_git_invocation(command_args) else {
-        run_command(&original_git, command_args);
-        return;
-    };
-
-    let is_network_command = matches!(
-        invocation.command.as_str(),
-        "clone" | "fetch" | "pull" | "push"
-    );
-
-    if !is_network_command {
-        run_command(&original_git, command_args);
-        return;
-    }
-
-    let has_github_url = command_args.iter().any(|arg| {
-        arg.starts_with("https://github.com")
-            || arg.starts_with("http://github.com")
-            || arg.starts_with("git@github.com:")
-            || arg.starts_with("ssh://git@github.com")
+    let decision = decide_route(&command_args, &routing_context).unwrap_or_else(|error| {
+        eprintln!("Error: {}", error);
+        exit(1);
     });
 
-    if has_github_url || is_current_repo_github() {
-        let wrapper_path = get_wrapper_path();
-        let wrapper_args = build_wrapper_args(command_args, &invocation);
-        run_command(&wrapper_path, &wrapper_args);
-    } else {
-        run_command(&original_git, command_args);
+    match decision {
+        Some(decision) => {
+            verbose_log(
+                verbose,
+                format!(
+                    "route={} reason={}",
+                    destination_name(decision.destination),
+                    decision.explanation
+                ),
+            );
+            match decision.destination {
+                Destination::NativeGit => run_command(&original_git, &command_args),
+                Destination::GitWrapper => {
+                    let wrapper_path = get_wrapper_path();
+                    run_command(wrapper_path.as_os_str(), &command_args);
+                }
+            }
+        }
+        None => run_command(&original_git, &command_args),
     }
 }
 
-fn get_wrapper_path() -> String {
-    // 获取当前可执行文件的目录
-    let current_exe = env::current_exe()
-        .expect("Failed to get current executable path");
-    let current_dir = current_exe.parent()
-        .expect("Failed to get parent directory");
-    
-    // git-wrapper 名称根据平台决定
+fn destination_name(destination: Destination) -> &'static str {
+    match destination {
+        Destination::NativeGit => "native-git",
+        Destination::GitWrapper => "git-wrapper",
+    }
+}
+
+fn verbose_requested(args: &[OsString]) -> bool {
+    args.iter()
+        .filter_map(|argument| argument.as_os_str().to_str())
+        .any(|arg| matches!(arg, "-v" | "--verbose"))
+}
+
+fn verbose_log(enabled: bool, message: impl std::fmt::Display) {
+    if enabled {
+        eprintln!("[git-tools verbose] {}", message);
+    }
+}
+
+fn get_wrapper_path() -> PathBuf {
+    let current_exe = env::current_exe().unwrap_or_else(|error| {
+        eprintln!("Failed to get current executable path: {}", error);
+        exit(1);
+    });
+    let current_dir = current_exe.parent().unwrap_or_else(|| {
+        eprintln!("Failed to get parent directory of current executable");
+        exit(1);
+    });
+
     #[cfg(windows)]
     let wrapper_name = "git-wrapper.exe";
     #[cfg(not(windows))]
     let wrapper_name = "git-wrapper";
-    
+
     let wrapper_path = current_dir.join(wrapper_name);
-    
     if !wrapper_path.exists() {
         eprintln!("Error: {} not found at {:?}", wrapper_name, wrapper_path);
-        eprintln!("Please ensure {} is in the same directory as git", wrapper_name);
+        eprintln!(
+            "Please ensure {} is in the same directory as git",
+            wrapper_name
+        );
         exit(1);
     }
-    
-    wrapper_path.to_string_lossy().to_string()
+
+    wrapper_path
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct GitInvocation {
-    command: String,
-    command_index: usize,
-    global_config_args: Vec<String>,
+fn build_command(program: &OsStr, args: &[OsString]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command
 }
 
-fn parse_git_invocation(args: &[String]) -> Option<GitInvocation> {
-    let mut index = 0;
-    let mut global_config_args = Vec::new();
-
-    while index < args.len() {
-        match args[index].as_str() {
-            "-c" => {
-                let value = args.get(index + 1)?;
-                global_config_args.push(args[index].clone());
-                global_config_args.push(value.clone());
-                index += 2;
-            }
-            command => {
-                return Some(GitInvocation {
-                    command: command.to_string(),
-                    command_index: index,
-                    global_config_args,
-                });
-            }
-        }
-    }
-
-    None
-}
-
-fn build_wrapper_args(args: &[String], invocation: &GitInvocation) -> Vec<String> {
-    let mut wrapper_args = Vec::new();
-    wrapper_args.push(invocation.command.clone());
-    wrapper_args.extend(invocation.global_config_args.clone());
-    wrapper_args.extend_from_slice(&args[invocation.command_index + 1..]);
-    wrapper_args
-}
-
-
-fn run_command(program: &str, args: &[String]) {
-    let status = Command::new(program)
-        .args(args)
+fn run_command(program: &OsStr, args: &[OsString]) {
+    let status = build_command(program, args)
         .status()
-        .unwrap_or_else(|e| {
-            eprintln!("Failed to execute {}: {}", program, e);
+        .unwrap_or_else(|error| {
+            eprintln!("Failed to execute {:?}: {}", program, error);
             exit(1);
         });
-    
-    exit(status.code().unwrap_or(1));
-}
 
-fn is_current_repo_github() -> bool {
-    // 检查当前目录是否是 git 仓库，且 remote 指向 GitHub
-    
-    // 尝试读取 .git/config
-    let git_config = Path::new(".git/config");
-    if !git_config.exists() {
-        return false;
-    }
-    
-    // 读取配置文件
-    if let Ok(content) = std::fs::read_to_string(git_config) {
-        // 查找 remote origin 的 URL
-        for line in content.lines() {
-            let line = line.trim();
-            if line.starts_with("url = ") || line.starts_with("url=") {
-                let url = line.split('=').nth(1).unwrap_or("").trim();
-                // 检查是否包含 github.com
-                if url.contains("github.com") {
-                    return true;
-                }
-            }
-        }
-    }
-    
-    false
+    exit(status.code().unwrap_or(1));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn strings(values: &[&str]) -> Vec<String> {
-        values.iter().map(|value| value.to_string()).collect()
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
     }
 
     #[test]
-    fn parses_clone_after_global_config_options() {
-        let args = strings(&[
-            "-c",
-            "filter.lfs.required=false",
-            "-c",
-            "filter.lfs.smudge=",
-            "-c",
-            "filter.lfs.clean=",
-            "-c",
-            "filter.lfs.process=",
+    fn detects_verbose_flags_without_rewriting_arguments() {
+        let original = args(&[
+            "-C",
+            "parent",
             "clone",
-            "--depth",
-            "1",
-            "https://github.com/mattpocock/skills.git",
-            "skills",
+            "https://example.com/repo.git",
+            "-v",
         ]);
-
-        let invocation = parse_git_invocation(&args).expect("git command should be found");
-
-        assert_eq!(invocation.command, "clone");
-        assert_eq!(invocation.command_index, 8);
+        assert!(verbose_requested(&original));
         assert_eq!(
-            invocation.global_config_args,
-            strings(&[
-                "-c",
-                "filter.lfs.required=false",
-                "-c",
-                "filter.lfs.smudge=",
-                "-c",
-                "filter.lfs.clean=",
-                "-c",
-                "filter.lfs.process=",
-            ])
-        );
-    }
-
-    #[test]
-    fn builds_wrapper_args_with_command_before_global_config() {
-        let args = strings(&[
-            "-c",
-            "filter.lfs.required=false",
-            "clone",
-            "--depth",
-            "1",
-            "https://github.com/mattpocock/skills.git",
-            "skills",
-        ]);
-        let invocation = parse_git_invocation(&args).expect("git command should be found");
-
-        assert_eq!(
-            build_wrapper_args(&args, &invocation),
-            strings(&[
+            original,
+            args(&[
+                "-C",
+                "parent",
                 "clone",
-                "-c",
-                "filter.lfs.required=false",
-                "--depth",
-                "1",
-                "https://github.com/mattpocock/skills.git",
-                "skills",
+                "https://example.com/repo.git",
+                "-v"
             ])
         );
+    }
+
+    #[test]
+    fn keeps_opaque_arguments_lossless_for_process_launch() {
+        let original = vec![OsString::from("clone"), opaque_argument()];
+        let command = build_command(OsStr::new("git"), &original);
+        let forwarded: Vec<OsString> = command.get_args().map(OsStr::to_os_string).collect();
+
+        assert_eq!(forwarded, original);
+    }
+
+    #[cfg(unix)]
+    fn opaque_argument() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![b'o', 0xff])
+    }
+
+    #[cfg(windows)]
+    fn opaque_argument() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[b'o' as u16, 0xd800])
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn opaque_argument() -> OsString {
+        OsString::from("opaque")
     }
 }
